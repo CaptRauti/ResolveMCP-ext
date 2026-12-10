@@ -4,6 +4,42 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] — 2026-12-10
+
+### Fixed
+
+- **A yes/no parameter given as a word did the opposite of what was asked.**
+  Thirteen parameters were read with `bool(p.get(...))`, and `bool("false")`
+  is `True`. Measured on v1.1.2 against a connected project:
+  `node_graph(action="enable", params={"node_index": 0, "enabled": "off"})`
+  switched the node **on**; `effects(action="set_enabled",
+  params={"enabled": "no"})` switched the effect **on**;
+  `project_presets(action="apply", params={"dry_run": "false"})` still
+  answered `dry_run: true`. None of them errored — a model sending
+  `"false"` got a success it did not ask for. All of them now go through one
+  `_bool()`: a real boolean, `true/false`, `yes/no`, `on/off`, `1/0` (case and
+  whitespace insensitive) are honoured; anything else is refused with
+  `Parameter 'enabled' must be true or false, got 'maybe'.` The set is
+  validated up front in `_check_params`, so no action can bypass it.
+- **`scale` and `new_track_index` were not validated the same way.**
+  `camera_comparison` with `scale="half"` died with `ValueError: could not
+  convert string to float` from inside the tool; `clip_position(action="set",
+  params={"new_track_index": 0})` placed the clip on track 0 — outside the
+  track list, the same silent address that `track_index` already refused.
+  Both now answer with the standard message (`new_track_index` must be a whole
+  number >= 1).
+- **A project without a media pool no longer crashes `camera_comparison`.**
+  `GetMediaPool()` returning `None` produced `AttributeError: 'NoneType'
+  object has no attribute 'GetRootFolder'`; it now returns an error naming the
+  cause.
+
+### Tests
+
+- `tests/test_offline.py` §10c pins the contract: every word form, the
+  refusals, `_check_params` on `dry_run`/`scale`, and one end-to-end call that
+  asserts `SetIsEnabled` really received `False` for `enabled="no"` — the
+  readback the old code would have contradicted.
+
 ## [1.1.2] — 2026-11-23
 
 ### Fixed

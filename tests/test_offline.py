@@ -368,6 +368,104 @@ finally:
     server._RESOLVE = _saved_resolve
 
 
+print("\n=== 10c. Ja/Nein-Parameter (bool() Falle) ===")
+# Why this exists: bool("false") is True. Parameters read that way got the
+# OPPOSITE of what was asked, silently - measured on v1.1.2: node_graph
+# enable enabled="off" switched the node ON, effects set_enabled enabled="no"
+# switched the effect ON, project_presets dry_run="false" still answered
+# dry_run=true. Words are now honoured, real booleans pass through, and
+# anything else is refused with the reason.
+try:
+    check('_bool("false") -> False', server._bool({"x": "false"}, "x") is False)
+    check('_bool("off") -> False', server._bool({"x": "off"}, "x") is False)
+    check('_bool("NO") -> False (case-insensitive)', server._bool({"x": "NO"}, "x") is False)
+    check('_bool("true") -> True', server._bool({"x": "true"}, "x") is True)
+    check('_bool("  yes ") -> True', server._bool({"x": "  yes "}, "x") is True)
+    check("_bool(0) -> False", server._bool({"x": 0}, "x") is False)
+    check("_bool(1) -> True", server._bool({"x": 1}, "x") is True)
+    check("_bool(False) -> False", server._bool({"x": False}, "x") is False)
+    check("_bool(fehlt, default=True) -> True", server._bool({}, "x", True) is True)
+    _refused = []
+    for _bad in ("maybe", [1], {"a": 1}, 2, -1):
+        try:
+            server._bool({"x": _bad}, "x")
+            _refused.append(repr(_bad))
+        except server._BoolError:
+            pass
+    check("unbekannte Ja/Nein-Werte werden abgelehnt", not _refused, ", ".join(_refused))
+    _bp = server._check_params("t", "a", {"enabled": "off"})
+    check("_check_params laesst enabled='off' durch (gueltig)", _bp is None, str(_bp))
+    _bp = server._check_params("t", "a", {"dry_run": "maybe"})
+    check("_check_params lehnt dry_run='maybe' ab",
+          isinstance(_bp, dict) and "dry_run" in str(_bp.get("error", "")), str(_bp))
+    _bp = server._check_params("t", "a", {"scale": "half"})
+    check("_check_params lehnt scale='half' ab",
+          isinstance(_bp, dict) and "scale" in str(_bp.get("error", "")), str(_bp))
+except AttributeError as _exc:
+    check(f"_bool vorhanden ({_exc})", False)
+
+_saved_connect_b = server._connect
+
+
+class _TL:
+    def __init__(self):
+        self.state = True
+        self.calls = []
+
+    def GetIsEnabled(self):
+        return self.state
+
+    def SetIsEnabled(self, v):
+        self.calls.append(v)
+        self.state = bool(v)
+        return True
+
+
+class _Proj:
+    def __init__(self):
+        self.tl = _TL()
+
+    def GetCurrentTimeline(self):
+        return self.tl
+
+    def GetName(self):
+        return "OFFLINE"
+
+
+class _PM:
+    def __init__(self):
+        self.p = _Proj()
+
+    def GetCurrentProject(self):
+        return self.p
+
+
+class _App:
+    def __init__(self):
+        self.pm = _PM()
+
+    def GetProductName(self):
+        return "DaVinci Resolve"
+
+    def GetProjectManager(self):
+        return self.pm
+
+
+try:
+    _app = _App()
+    server._connect = lambda: _app
+    _r = server.clip_position(action="enabled", params={"enabled": "no"})
+    check("clip_position enabled='no' schaltet wirklich AUS",
+          _app.pm.p.tl.calls[-1:] == [False],
+          f"SetIsEnabled sah {_app.pm.p.tl.calls[-1:]}, Antwort {_r}")
+    _r = server.clip_position(action="enabled", params={"enabled": "maybe"})
+    check("clip_position enabled='maybe' liefert error, schaltet nichts",
+          isinstance(_r, dict) and "error" in _r and len(_app.pm.p.tl.calls) == 1,
+          str(_r)[:120])
+finally:
+    server._connect = _saved_connect_b
+
+
 print("\n=== 11. Alle Quelldateien parsen ===")
 for base, _dirs, files in os.walk(ROOT):
     if ".git" in base or "__pycache__" in base:

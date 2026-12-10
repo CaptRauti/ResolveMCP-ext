@@ -21,7 +21,7 @@ import os
 import sys
 from typing import Any, Dict, List, Optional
 
-__version__ = "1.1.2"
+__version__ = "1.1.3"
 
 # --- locating DaVinci Resolve --------------------------------------------
 #
@@ -368,6 +368,60 @@ _NUMERIC_PARAMS = (
     "track_index", "start_frame", "new_track_index", "frame_offset",
     "left", "right", "offset_frames", "node_index", "index", "new_index",
     "max_dimension", "quality", "stars", "scene_gap_frames", "sync_at",
+    "scale",
+)
+
+# Parameters read as a yes/no switch. A model that sends "false", "no" or
+# "off" means no, but ``bool("false")`` is True - so those words silently
+# did the OPPOSITE of what was asked. Measured on v1.1.2: node_graph
+# enable enabled="off" switched the node ON, effects set_enabled
+# enabled="no" switched the effect ON, project_presets dry_run="false"
+# still answered dry_run=true. Anything that is not a recognisable switch
+# is refused rather than guessed.
+_TRUE_WORDS = ("1", "true", "yes", "on", "y", "t")
+_FALSE_WORDS = ("0", "false", "no", "off", "n", "f", "")
+
+
+class _BoolError(Exception):
+    """A parameter that must be yes/no but is neither."""
+
+    def __init__(self, key: str, raw: Any):
+        self.key, self.raw = key, raw
+        super().__init__(
+            f"Parameter '{key}' must be true or false, got {raw!r}. "
+            "Send it as a JSON boolean."
+        )
+
+
+def _bool(p: Dict[str, Any], key: str, default: Optional[bool] = None) -> Optional[bool]:
+    """Read a yes/no parameter without ``bool()``'s trap.
+
+    ``bool("false")`` is True. Parameters read that way got the opposite of
+    what was asked, silently - no error, no readback that contradicts it.
+    This accepts a real boolean, the usual words and 0/1, and refuses
+    everything else with the reason spelled out.
+    """
+    if key not in p or p.get(key) is None:
+        return default
+    raw = p.get(key)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        word = raw.strip().lower()
+        if word in _TRUE_WORDS:
+            return True
+        if word in _FALSE_WORDS:
+            return False
+    raise _BoolError(key, raw)
+
+
+_BOOL_PARAMS = (
+    "enabled", "dry_run", "move_linked", "recursive", "use_nested",
+    "duration_from_clip", "update_linked_items", "save_first",
+    "preserve_folder_name", "copy_all_video", "copy_all_audio", "confirm",
+    "clear",
 )
 
 
@@ -435,7 +489,10 @@ def _check_params(tool: str, action: str, p: Any) -> Optional[Dict[str, Any]]:
         for key in _NUMERIC_PARAMS:
             if key in p:
                 _num(p, key)
-    except _ParamError as exc:
+        for key in _BOOL_PARAMS:
+            if key in p:
+                _bool(p, key)
+    except (_ParamError, _BoolError) as exc:
         return _err(str(exc))
     tt = p.get("track_type")
     if tt is not None and tt not in ("video", "audio", "subtitle"):
@@ -920,7 +977,7 @@ def effects(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, A
             for e in (item.GetEffects(c) or []):
                 try:
                     if e.GetIndex() == index:
-                        if not e.SetIsEnabled(bool(enabled)):
+                        if not e.SetIsEnabled(_bool(p, "enabled")):
                             return _err(f"SetIsEnabled returned False on {c} #{index}.")
                         return _ok(effect=_effect_info(e))
                 except Exception:
@@ -1059,9 +1116,9 @@ def clip_attrs(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         return _err(f"Source: {serr}")
 
     opts = dict(p.get("options") or {})
-    if p.get("copy_all_video"):
+    if _bool(p, "copy_all_video", False):
         opts["allVideoAttributes"] = True
-    if p.get("copy_all_audio"):
+    if _bool(p, "copy_all_audio", False):
         opts["allAudioAttributes"] = True
     if not opts:
         return _err(
@@ -1289,11 +1346,17 @@ def clip_position(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         if p.get("start_frame") is not None:
             pos["startFrame"] = float(_num(p, "start_frame"))
         if p.get("new_track_index") is not None:
-            pos["trackIndex"] = int(_num(p, "new_track_index"))
+            _nti = _num(p, "new_track_index")
+            if not isinstance(_nti, int) or _nti < 1:
+                return _err(
+                    f"Parameter 'new_track_index' must be a whole number >= 1 "
+                    f"(1 is the bottom track), got {p.get('new_track_index')!r}."
+                )
+            pos["trackIndex"] = int(_nti)
         if not pos:
             return _err("set needs start_frame and/or new_track_index.")
         before = item.GetStart()
-        ok = item.SetPosition(pos, bool(p.get("move_linked", True)))
+        ok = item.SetPosition(pos, _bool(p, "move_linked", True))
         if not ok:
             return _err(
                 "SetPosition returned False — nothing was moved. On 21.2.0.6 "
@@ -1342,7 +1405,7 @@ def clip_position(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
             if s.get("track_index") is not None:
                 pos["trackIndex"] = int(s["track_index"])
             before = it.GetStart()
-            ok = it.SetPosition(pos, bool(p.get("move_linked", True)))
+            ok = it.SetPosition(pos, _bool(p, "move_linked", True))
             results.append({
                 "name": it.GetName(),
                 "success": bool(ok),
@@ -1367,7 +1430,7 @@ def clip_position(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
         left, right = p.get("left"), p.get("right")
         if left is None and right is None:
             return _err("set_offset needs left and/or right (frame counts, float ok).")
-        upd = bool(p.get("update_linked_items", True))
+        upd = _bool(p, "update_linked_items", True)
 
         def _snap(it):
             try:
@@ -1547,7 +1610,7 @@ def clip_position(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
     if action == "enabled":
         if p.get("enabled") is None:
             return _ok(enabled=tl.GetIsEnabled())
-        ok = tl.SetIsEnabled(bool(p["enabled"]))
+        ok = tl.SetIsEnabled(_bool(p, "enabled"))
         if not ok:
             return _err("SetIsEnabled returned False.")
         state = None
@@ -2190,7 +2253,7 @@ def photo_albums(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[s
             return _ok(rating=got)
 
         if action == "flag":
-            if p.get("clear"):
+            if _bool(p, "clear", False):
                 ok = photo.ClearFlags(p.get("color") or "All")
                 if not ok:
                     return _err("ClearFlags returned False.")
@@ -2209,7 +2272,7 @@ def photo_albums(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[s
             return _ok(flags=photo.GetFlagList())
 
         if action == "clip_color":
-            if p.get("clear"):
+            if _bool(p, "clear", False):
                 photo.ClearClipColor()
                 return _ok(clip_color=photo.GetClipColor())
             color = p.get("color")
@@ -2509,7 +2572,7 @@ def node_graph(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
         enabled = p.get("enabled")
         if enabled is None:
             return _err("enable needs enabled (bool).")
-        res, err = _g("SetNodeEnabled", idx, bool(enabled))
+        res, err = _g("SetNodeEnabled", idx, _bool(p, "enabled"))
         if err or res is False:
             return _err(err or f"SetNodeEnabled({idx}, {enabled}) returned False.")
         return _ok(nodes=_snapshot())
@@ -2757,7 +2820,7 @@ def project_extras(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
         if fn is None:
             return _err("This build does not expose SetQuickExportEnabledForRenderPreset.")
         try:
-            ok = fn(name, bool(enabled))
+            ok = fn(name, _bool(p, "enabled"))
         except TypeError:
             return _err("SetQuickExportEnabledForRenderPreset is not callable on this build.")
         if not ok:
@@ -2765,7 +2828,7 @@ def project_extras(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
                 f"SetQuickExportEnabledForRenderPreset('{name}', {enabled}) "
                 "returned False — the preset must already exist."
             )
-        return _ok(preset=name, quick_export=bool(enabled))
+        return _ok(preset=name, quick_export=_bool(p, "enabled"))
 
     if action == "audio_formats":
         fn = getattr(proj, "GetAudioRenderFormats", None)
@@ -2808,7 +2871,7 @@ def project_extras(action: str, params: Optional[Dict[str, Any]] = None) -> Dict
             if fn is None:
                 return _err("This build does not expose MediaPoolItem.GetTranscription.")
             try:
-                res = fn(bool(p.get("use_nested", False)))
+                res = fn(_bool(p, "use_nested", False))
             except TypeError:
                 return _err("GetTranscription is not callable on this build.")
             if not res:
@@ -2958,6 +3021,11 @@ def camera_comparison(action: str, params: Optional[Dict[str, Any]] = None) -> D
         return err
     _, _, proj, tl = ctx
     mp = proj.GetMediaPool()
+    if mp is None:
+        return _err(
+            "This project exposes no media pool (GetMediaPool() returned None). "
+            "Camera comparison works on the media pool; open a project first."
+        )
     if tl is None:
         return _err("No current timeline.")
 
@@ -3044,7 +3112,7 @@ def camera_comparison(action: str, params: Optional[Dict[str, Any]] = None) -> D
         return _ok(clips=out, count=len(out), resolution=[res_x, res_y])
 
     if action in ("grid_2x2", "split_h", "split_v"):
-        scale = float(p.get("scale", 0.5))
+        scale = _num(p, "scale", 0.5)
         if action == "grid_2x2":
             plan = GRID_2X2
         elif action == "split_h":
@@ -3089,7 +3157,7 @@ def camera_comparison(action: str, params: Optional[Dict[str, Any]] = None) -> D
                 "{x?, y?, scale?}} where x/y are fractions of the timeline "
                 "raster (+x right, +y up) and scale multiplies 1.0 zoom."
             )
-        scale_default = float(p.get("scale", 1.0))
+        scale_default = _num(p, "scale", 1.0)
         results = []
         for target, spec in assignments.items():
             by_id = _select(ids=[target])
@@ -3137,7 +3205,7 @@ def camera_comparison(action: str, params: Optional[Dict[str, Any]] = None) -> D
         return _ok(reset=results, count=len(results))
 
     if action == "markers":
-        from_clip = bool(p.get("duration_from_clip", True))
+        from_clip = _bool(p, "duration_from_clip", True)
         added, by_camera, failed = 0, {}, []
 
         def _marker_at(frame_id, color, name, note, dur):
@@ -3192,7 +3260,7 @@ def camera_comparison(action: str, params: Optional[Dict[str, Any]] = None) -> D
         return out
 
     if action == "sort_to_bins":
-        recursive = bool(p.get("recursive", True))
+        recursive = _bool(p, "recursive", True)
         wanted = p.get("folder_name")
         prefix_filter = p.get("prefix")
 
@@ -3700,7 +3768,7 @@ def auto_color(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str
     if terr:
         return terr
 
-    if p.get("dry_run"):
+    if _bool(p, "dry_run", False):
         return _dry_run_response(
             action, _project_scope(proj),
             {"apply": ["grade"], "enable": ["auto_color flag"],
@@ -3771,7 +3839,7 @@ def cdl(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     if terr:
         return terr
     node_index = int(p.get("node_index", 1))
-    if p.get("dry_run"):
+    if _bool(p, "dry_run", False):
         return _dry_run_response(
             action, _project_scope(proj),
             ["CDL on node {}".format(node_index)] if action == "set" else [],
@@ -3940,7 +4008,7 @@ def clone_media(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
     def _apply_settings():
         spec = {}
         if p.get("preserve_folder_name") is not None:
-            spec["PreserveFolderName"] = bool(p["preserve_folder_name"])
+            spec["PreserveFolderName"] = _bool(p, "preserve_folder_name")
         if p.get("checksum_type") is not None:
             attr = _CLONE_CHECKSUM.get(str(p["checksum_type"]).lower())
             if not attr:
@@ -4089,7 +4157,7 @@ def project_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
     name = p.get("preset_name") or p.get("name")
     if not name:
         return _err(f"{action} needs preset_name.")
-    dry_run = p.get("dry_run", True)
+    dry_run = _bool(p, "dry_run", True)
     if dry_run:
         return _ok(
             dry_run=True,
@@ -4106,7 +4174,7 @@ def project_presets(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         )
 
     saved = None
-    if p.get("save_first", True):
+    if _bool(p, "save_first", True):
         saved, _w, _se = _call_any([("ProjectManager", pm)], "SaveProject")
 
     method = {
